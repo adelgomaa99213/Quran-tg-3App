@@ -1,0 +1,227 @@
+name: Build QuranApp APK
+
+# يعمل مع أي اسم لملف الـ zip، وأي مستوى تداخل للمجلدات، وبدون zip (ملفات مرفوعة مباشرة).
+# الخطوات الاختيارية (الخط، الصفحات، الصوت) لا توقف البناء أبداً؛ وللبناء نفسه 3 محاولات متدرجة.
+# الناتج يعمل على أندرويد 5.0 (API 21) وما فوق، وهو أدنى إصدار يدعمه المشروع (minSdk 21).
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      with_audio:
+        description: "تضمين الصوت الكامل (6236 ملفاً) — يأخذ وقتاً طويلاً"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      WITH_AUDIO: ${{ github.event_name == 'push' || inputs.with_audio }}
+      LC_ALL: C.UTF-8
+
+    steps:
+      - name: 1. سحب الكود
+        uses: actions/checkout@v4
+
+      # أي ملف zip في المستودع (أي اسم، حتى بمسافات أو بالعربية) يُفك في مجلد منفصل،
+      # ثم يُبحث عن settings.gradle(.kts) الأقرب للجذر ويُعتمد مجلده مشروعاً.
+      - name: 2. فك الضغط وإيجاد مشروع Gradle تلقائياً
+        shell: bash
+        run: |
+          shopt -s nullglob globstar nocaseglob
+          mkdir -p "$RUNNER_TEMP/unz"
+          i=0
+          while IFS= read -r -d '' z; do
+            i=$((i+1))
+            echo "فك: $z"
+            mkdir -p "$RUNNER_TEMP/unz/$i"
+            unzip -q -o "$z" -d "$RUNNER_TEMP/unz/$i" || echo "::warning::تعذّر فك $z"
+          done < <(find . -type f -iname '*.zip' -not -path './.git/*' -not -path './node_modules/*' -print0)
+          echo "عدد الأرشيفات المفكوكة: $i"
+
+          best=""; bestd=999
+          while IFS= read -r f; do
+            d=$(dirname "$f")
+            depth=$(awk -F/ '{print NF}' <<<"$d")
+            # نتجاهل مجلدات build المؤقتة، ونفضّل الأقرب للجذر ثم الذي فيه app/
+            [[ "$d" == *"/build/"* ]] && continue
+            if [ -d "$d/app" ] && [ "$depth" -le "$bestd" ]; then best="$d"; bestd=$depth
+            elif [ -z "$best" ]; then best="$d"; bestd=$depth; fi
+          done < <( { find . -maxdepth 6 \( -name settings.gradle.kts -o -name settings.gradle \) -not -path './.git/*' -not -path "./_unz/*";
+                      find "$RUNNER_TEMP/unz" -maxdepth 6 \( -name settings.gradle.kts -o -name settings.gradle \); } )
+
+          if [ -z "$best" ]; then
+            echo "::error::لم أجد settings.gradle.kts لا في المستودع ولا داخل أي zip."
+            echo "محتوى المستودع:"; find . -maxdepth 3 -not -path './.git*' | head -60
+            exit 1
+          fi
+          PROJ="$(cd "$best" && pwd)"
+          echo "PROJ=$PROJ" >> "$GITHUB_ENV"
+          echo "جذر المشروع: $PROJ"
+          echo "ملفات app/src/main: $(find "$PROJ/app/src/main" -type f 2>/dev/null | wc -l)"
+
+      - name: 3. إعداد Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # الخط العثماني: يُستعمل إن وُجد في المشروع، وإلا يُنزَّل. الفشل هنا لا يوقف شيئاً.
+      - name: 3أ. الخط العثماني (اختياري)
+        continue-on-error: true
+        working-directory: ${{ env.PROJ }}
+        shell: bash
+        run: |
+          F=app/src/main/assets/fonts/uthmanic_hafs.ttf
+          if [ -f "$F" ] && [ "$(stat -c%s "$F")" -gt 100000 ]; then echo "الخط موجود"; exit 0; fi
+          mkdir -p app/src/main/assets/fonts
+          for URL in \
+            "https://static-cdn.tarteel.ai/qul/fonts/UthmanicHafs_V22.ttf" \
+            "https://cdn.jsdelivr.net/gh/thetruetruth/quran-data-kfgqpc@main/hafs/font/hafs.18.ttf"; do
+            echo "محاولة: $URL"
+            if curl -fsSL --retry 3 --max-time 120 -o /tmp/hafs.ttf "$URL" \
+               && [ "$(stat -c%s /tmp/hafs.ttf)" -gt 100000 ] \
+               && od -An -tx1 -N4 /tmp/hafs.ttf | tr -d ' \n' | grep -qE '^(00010000|74727565|4f54544f)$'; then
+              cp /tmp/hafs.ttf "$F"; echo "تم التنزيل"; exit 0
+            fi
+          done
+          echo "::warning::تعذّر تنزيل الخط؛ سيُستعمل خط النظام."
+
+      # ألوان التجويد + تقسيم صفحات المصحف. أي فشل يعني فقط أن التطبيق يعمل بالقارئ القديم.
+      - name: 3ب. صفحات المصحف وألوان التجويد (اختياري)
+        continue-on-error: true
+        working-directory: ${{ env.PROJ }}
+        shell: bash
+        run: |
+          A=app/src/main/assets
+          [ -f tools/tajweed.py ] && python3 tools/tajweed.py $A/quran.json $A/tajweed.json || echo "::warning::لا يوجد tajweed.py"
+          if [ -f $A/pages.json ] && [ "$(stat -c%s $A/pages.json)" -gt 100000 ]; then echo "pages.json موجود"; exit 0; fi
+          if [ -f tools/build_pages.py ]; then
+            python3 tools/build_pages.py $A/quran.json $A/pages.json || echo "::warning::بُني pages.json مع ملاحظات"
+          fi
+          ls -la $A/pages.json 2>/dev/null || echo "::warning::لا يوجد pages.json؛ سيعمل القارئ القديم"
+
+      - name: 4. تثبيت ffmpeg و curl
+        if: env.WITH_AUDIO == 'true'
+        continue-on-error: true
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg curl
+
+      - name: 5. استرجاع الصوت من الكاش
+        if: env.WITH_AUDIO == 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.PROJ }}/app/src/main/assets/audio
+          key: audio-husary-opus-18k-v3-${{ github.run_id }}
+          restore-keys: |
+            audio-husary-opus-18k-v3-
+            audio-husary-opus-18k-v2-
+
+      - name: 6. تحميل الصوت (يكمل من حيث توقف، ولا يوقف البناء)
+        if: env.WITH_AUDIO == 'true'
+        continue-on-error: true
+        timeout-minutes: 200
+        working-directory: ${{ env.PROJ }}
+        shell: bash
+        run: |
+          if [ -f tools/fetch_audio.sh ]; then
+            set -o pipefail
+            bash tools/fetch_audio.sh 2>&1 | tee /tmp/audio_fetch.log
+          else
+            echo "::warning::لا يوجد tools/fetch_audio.sh — يُبنى التطبيق بدون صوت"
+          fi
+
+      - name: 7. حفظ الصوت في الكاش
+        if: always() && env.WITH_AUDIO == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.PROJ }}/app/src/main/assets/audio
+          key: audio-husary-opus-18k-v3-${{ github.run_id }}
+
+      # الصوت الناقص لا يمنع البناء: نكتفي بتنبيه.
+      - name: 8. فحص الصوت (تنبيه فقط)
+        if: env.WITH_AUDIO == 'true'
+        continue-on-error: true
+        working-directory: ${{ env.PROJ }}
+        shell: bash
+        run: |
+          N=$(find app/src/main/assets/audio -name '*.opus' 2>/dev/null | wc -l)
+          echo "ملفات opus: $N من 6236"
+          [ "$N" -lt 6174 ] && echo "::warning::الصوت غير مكتمل ($N) — سيُبنى التطبيق بما توفّر. أعد التشغيل ليكمل من الكاش."
+          exit 0
+
+      - name: 9أ. Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
+
+      - name: 9ب. Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      # ثلاث محاولات: عادية ← نظيفة مع تحديث الاعتماديات ← نظيفة بدون الصوت. يتوقف عند أول نجاح.
+      - name: 10. بناء APK (3 محاولات)
+        working-directory: ${{ env.PROJ }}
+        shell: bash
+        run: |
+          if [ -n "$ANDROID_HOME" ]; then echo "sdk.dir=$ANDROID_HOME" > local.properties; fi
+          gradle --version | head -6
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          run_build() { gradle :app:assembleDebug --stacktrace --no-daemon --console=plain "$@" 2>&1 | tee -a /tmp/gradle.log; return ${PIPESTATUS[0]}; }
+          ok=0
+          echo "=== المحاولة 1 ===";  run_build && [ -f "$APK" ] && ok=1
+          if [ $ok -eq 0 ]; then
+            echo "=== المحاولة 2: تنظيف + تحديث الاعتماديات ==="
+            gradle clean --no-daemon --console=plain || true
+            run_build --refresh-dependencies --no-build-cache && [ -f "$APK" ] && ok=1
+          fi
+          if [ $ok -eq 0 ]; then
+            echo "=== المحاولة 3: بدون ملفات الصوت (قد يكون السبب الحجم/الذاكرة) ==="
+            echo "::warning::بُني التطبيق بدون الصوت بعد فشل المحاولتين."
+            rm -f app/src/main/assets/audio/*.opus
+            gradle clean --no-daemon --console=plain || true
+            run_build --no-build-cache && [ -f "$APK" ] && ok=1
+          fi
+          if [ $ok -eq 0 ]; then
+            echo "================= سبب الفشل ================="
+            sed -n '/FAILURE:/,$p' /tmp/gradle.log | head -60
+            exit 1
+          fi
+          ls -la "$APK"
+
+      - name: 11. فحص الصوت داخل APK (تنبيه فقط)
+        if: env.WITH_AUDIO == 'true'
+        continue-on-error: true
+        working-directory: ${{ env.PROJ }}
+        shell: bash
+        run: |
+          N=$(unzip -l app/build/outputs/apk/debug/app-debug.apk | grep -c 'assets/audio/.*\.opus' || true)
+          echo "opus داخل APK: $N"
+          [ "$N" -lt 6174 ] && echo "::warning::الصوت داخل APK ناقص ($N)"
+          exit 0
+
+      - name: 12. رفع APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuranApp-${{ env.WITH_AUDIO == 'true' && 'Full' || 'Light' }}-minSdk21
+          path: ${{ env.PROJ }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: 13. رفع سجل البناء
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            /tmp/gradle.log
+            /tmp/audio_fetch.log
+          if-no-files-found: ignore
